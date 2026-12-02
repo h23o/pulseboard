@@ -9,6 +9,11 @@ import KPICard from "@/components/KPICard/KPICard";
 import TrendChart from "@/components/TrendChart/TrendChart";
 import DashboardClient from "./DashboardClient";
 
+// Always render per request from the live marts. Without this, `next build`
+// tries to prerender the page (querying the DB at build time) and would serve
+// a stale snapshot instead of what the scheduled pipeline last loaded.
+export const dynamic = "force-dynamic";
+
 const NHS_STATS_URL =
   "https://www.england.nhs.uk/statistics/statistical-work-areas/ae-waiting-times-and-activity/";
 

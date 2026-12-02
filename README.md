@@ -1,9 +1,14 @@
 # PulseBoard
 
+[![CI](https://github.com/h23o/pulseboard/actions/workflows/ci.yml/badge.svg)](https://github.com/h23o/pulseboard/actions/workflows/ci.yml)
+[![Data pipeline](https://github.com/h23o/pulseboard/actions/workflows/pipeline.yml/badge.svg)](https://github.com/h23o/pulseboard/actions/workflows/pipeline.yml)
+
 NHS A&E 4-hour performance analytics pipeline and dashboard. Ingests every monthly
 CSV published by NHS England (2015 – present), transforms it through a dbt model
 layer, and serves it from a Next.js server-component dashboard with direct PostgreSQL
-queries — no API layer, no caching indirection.
+queries — no API layer, no caching indirection. A scheduled GitHub Actions
+workflow keeps the data current (crawl → load new files → `dbt build`), and every
+push runs the loader and dbt models against a real PostgreSQL in CI.
 
 ---
 
@@ -106,6 +111,59 @@ dbt run
 
 ---
 
+## Orchestration & CI/CD
+
+Two GitHub Actions workflows. Both run the same entry points you run locally
+(`load_raw.py`, `dbt build`), and `make pipeline` reproduces the scheduled run.
+
+### Scheduled refresh — [`pipeline.yml`](.github/workflows/pipeline.yml)
+
+```
+cron 10:17 UTC daily  (or manual "Run workflow", optional --full-refresh)
+  │
+  ├─ preflight          skip with a warning if DB secrets aren't configured
+  ├─ psql init.sql      idempotent; bootstraps an empty hosted database
+  ├─ load_raw.py        crawl NHS → download only files not yet in raw → load
+  ├─ dbt build          models + all data tests (runs even if one file failed)
+  ├─ dbt source freshness   warn 35 days / error 90 days since last new load
+  └─ upload run_results.json, manifest.json, dbt.log
+```
+
+NHS England publishes monthly A&E figures on the second Thursday of the month at
+09:30 UK time, so a daily run picks up a release the same day. On other days the
+run costs about 10 page requests: `load_raw.py` asks the database which files are
+already loaded and passes that list to the scraper, so a fresh runner with an
+empty `data/raw/` downloads only new files, not the full archive.
+
+How the run fails, so that problems show up instead of passing silently:
+
+| Situation | Result |
+|---|---|
+| A file fails to download, normalise or load | `load_raw.py` exits 1 and the job goes red; other files still load and `dbt build` still runs |
+| The NHS page layout changes and the crawl finds 0 CSV links | `NoCsvLinksFound` is raised and the job goes red |
+| The crawl "works" but finds nothing new for months | `dbt source freshness` warns at 35 days and fails at 90 |
+| A dbt data test fails (bad era conversion, duplicate trust-month) | `dbt build` goes red |
+| A crash in the middle of loading a file | That file's insert is rolled back as one transaction, so the next run retries it |
+| Two runs overlap | The `concurrency` group queues the second run; neither is cancelled mid-load |
+
+**Setup:** add repository secrets `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`
+(optionally `DB_PORT`) for a hosted PostgreSQL such as Neon, Supabase or RDS. TLS
+defaults to `PGSSLMODE=require`; set a repository *variable* `PGSSLMODE` to
+change it. The first run backfills the whole archive. Point the dashboard's
+`POSTGRES_URL` at the same database.
+
+### Continuous integration — [`ci.yml`](.github/workflows/ci.yml)
+
+Runs on every push to `main` and every pull request:
+
+| Job | What it proves |
+|---|---|
+| **Python unit tests** | `pytest`: normalisation across all three CSV eras, link discovery, skipping already-loaded files, atomic downloads, loader idempotency and rollback, exit codes |
+| **Load fixtures + dbt build** | Starts PostgreSQL 15 and applies `init.sql`. Loads [synthetic fixture CSVs](tests/fixtures/nhs_csv/) covering every era with the real loader, then runs it **again and asserts zero new rows**. Then runs `dbt build` (models and all tests) and `dbt source freshness`, and checks the mart holds the expected 12 rows / 4 months / 3 trusts |
+| **Frontend** | `npm ci`, `tsc --noEmit`, `next build` |
+
+---
+
 ## Tech stack
 
 | Layer | Technology |
@@ -117,6 +175,7 @@ dbt run
 | Charts | Recharts (ComposedChart) |
 | DB client | `postgres` npm package (tagged-template auto-parameterisation) |
 | Testing | pytest, pytest-mock |
+| Orchestration / CI | GitHub Actions (cron schedule + PR checks), PostgreSQL service container |
 
 ---
 
@@ -124,6 +183,10 @@ dbt run
 
 ```
 pulseboard/
+├── .github/workflows/
+│   ├── ci.yml                  Tests + fixture load + dbt build + frontend build
+│   └── pipeline.yml            Scheduled daily ingest → dbt build → freshness
+├── Makefile                    test / ingest / transform / pipeline
 ├── docker-compose.yml          PostgreSQL 15 container
 ├── docker/
 │   └── init.sql                Schema creation (raw, staging, marts)
@@ -156,7 +219,9 @@ pulseboard/
 │
 ├── tests/
 │   ├── conftest.py
-│   └── test_ingestion.py       6 unit tests, no DB or network required
+│   ├── test_ingestion.py       Normalisation unit tests
+│   ├── test_pipeline.py        Scraper + loader orchestration tests
+│   └── fixtures/nhs_csv/       Synthetic CSVs (all 3 eras) loaded by CI
 │
 └── frontend/
     ├── lib/
@@ -308,21 +373,33 @@ PASS=4  WARN=0  ERROR=0  SKIP=0  TOTAL=4
 ```
 $ pytest tests/ -v
 
-collected 6 items
+collected 20 items
 
-tests/test_ingestion.py::test_dash_values_become_none        PASSED
-tests/test_ingestion.py::test_header_rows_are_dropped        PASSED
-tests/test_ingestion.py::test_column_aliases_era2_format     PASSED
-tests/test_ingestion.py::test_column_aliases_era3_format     PASSED
-tests/test_ingestion.py::test_latin1_encoding_does_not_crash PASSED
-tests/test_ingestion.py::test_output_columns_are_complete    PASSED
+tests/test_ingestion.py::test_dash_values_become_none                    PASSED
+tests/test_ingestion.py::test_header_rows_are_dropped                    PASSED
+tests/test_ingestion.py::test_column_aliases_era2_format                 PASSED
+tests/test_ingestion.py::test_column_aliases_era3_format                 PASSED
+tests/test_ingestion.py::test_latin1_encoding_does_not_crash             PASSED
+tests/test_ingestion.py::test_output_columns_are_complete                PASSED
+tests/test_pipeline.py::test_year_subpage_links_are_found_and_deduplicated PASSED
+tests/test_pipeline.py::test_csv_links_are_absolute_and_deduplicated     PASSED
+tests/test_pipeline.py::test_fetch_skips_files_already_loaded            PASSED
+tests/test_pipeline.py::test_fetch_records_failed_downloads              PASSED
+tests/test_pipeline.py::test_fetch_raises_when_no_csv_links              PASSED
+tests/test_pipeline.py::test_interrupted_download_leaves_no_partial_file PASSED
+tests/test_pipeline.py::test_ci_fixtures_normalise_to_three_trusts[...]  PASSED (x4)
+tests/test_pipeline.py::test_loader_is_idempotent                        PASSED
+tests/test_pipeline.py::test_failed_load_rolls_back_so_file_is_retried   PASSED
+tests/test_pipeline.py::test_main_exits_nonzero_when_a_file_fails        PASSED
+tests/test_pipeline.py::test_main_exits_zero_on_clean_run                PASSED
 
-6 passed in 0.91s
+20 passed
 ```
 
-Tests are self-contained — no database or network connection required. Each test
-writes a temporary CSV to disk, calls `normalise_csv()`, asserts on the output
-DataFrame, and deletes the temp file.
+Tests are self-contained, with no database or network connection required.
+Normalisation tests write temporary CSVs and assert on `normalise_csv()` output.
+Scraper tests fake HTTP. Loader tests run `load_raw` against SQLite with an
+attached `raw` schema. The PostgreSQL path is covered by the CI `dbt-build` job.
 
 ---
 
@@ -350,7 +427,9 @@ python ingestion/load_raw.py  # fetch → normalise → load (idempotent)
 ```
 
 Expect ~97 CSV files downloaded and ~20,590 rows loaded across 281 trusts.
-Re-running skips files already present.
+Re-running skips files already present. To load CSVs you already have instead
+of crawling, use `python ingestion/load_raw.py --source-dir path/to/csvs`.
+The script exits non-zero if any file fails.
 
 ### 3. Run dbt transformations
 
@@ -375,6 +454,9 @@ npm run dev
 
 Open `http://localhost:3000`.
 
+Steps 2–3 together are `make pipeline` (the same steps the scheduled workflow
+runs); `make test` runs the unit tests.
+
 ---
 
 ## Design decisions
@@ -396,9 +478,23 @@ schema-tolerant — a new column header variant in a future NHS file cannot brea
 ingestion. All type coercion happens in the dbt staging model where failures
 surface as test results rather than pipeline crashes.
 
-**Idempotent ingestion.** Both `fetch_nhs.py` (file existence check) and
-`load_raw.py` (`_source_file` column check) skip work already done. Re-running
-after a partial failure or a new monthly release is always safe.
+**Idempotent ingestion.** `load_raw.py` reads the set of already-loaded
+`_source_file`s and passes it to `fetch_nhs.py`, which skips those files as well
+as any already on disk. Each file is inserted in one transaction, and downloads
+are written to a `.part` file and renamed when complete. A crash therefore never
+leaves a half-loaded file or a truncated CSV that a later run would treat as
+done. Re-running after a partial failure or a new monthly release is always safe,
+and CI checks this by loading the fixtures twice.
+
+**GitHub Actions over Dagster/Prefect.** The pipeline is one linear chain that
+runs once a day over ~20k rows. A cron workflow needs no scheduler to host,
+keeps run history and logs next to the code, and shares its setup steps with CI.
+If the DAG grows (more sources, sensors on NHS publication, backfills by
+partition), the same entry points can move into Dagster assets unchanged.
+
+**Dashboard is always rendered per request.** `app/page.tsx` sets
+`dynamic = "force-dynamic"`, so `next build` never prerenders a snapshot. What
+the dashboard shows is whatever the scheduled pipeline loaded last.
 
 **`generate_schema_name` macro.** Without this dbt override, schemas are prefixed
 with the target name: `dev_staging`, `dev_marts`. The macro uses the custom schema

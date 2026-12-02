@@ -1,0 +1,136 @@
+# Data pipeline – keeps the production database fresh without manual runs.
+#
+#   crawl NHS England → load only new CSVs → dbt build (models + tests)
+#   → dbt source freshness
+#
+# NHS England publishes monthly A&E figures on the second Thursday of each
+# month at 09:30 UK time.  Running daily at 10:17 UTC picks a release up the
+# same day, and is cheap on other days: the crawl reads ~10 index pages and
+# the loader skips every file already in raw.ae_attendances.
+#
+# Setup: add repository secrets DB_HOST, DB_NAME, DB_USER, DB_PASSWORD
+# (and optionally DB_PORT) pointing at a hosted PostgreSQL.  Until DB_HOST is
+# set, scheduled runs skip with a warning instead of failing.
+name: Data pipeline
+
+on:
+  schedule:
+    - cron: "17 10 * * *"
+  workflow_dispatch:
+    inputs:
+      full_refresh:
+        description: "Rebuild dbt models with --full-refresh"
+        type: boolean
+        default: false
+
+# Never run two loads at once, and never cancel one mid-load.
+concurrency:
+  group: data-pipeline
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Check configuration
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - id: check
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ -n "$DB_HOST" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "configured=false" >> "$GITHUB_OUTPUT"
+          msg="Set repository secrets DB_HOST, DB_NAME, DB_USER and DB_PASSWORD to enable the data pipeline."
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "::error title=Pipeline not configured::$msg"
+            exit 1
+          fi
+          echo "::warning title=Pipeline not configured::$msg Skipping."
+
+  refresh:
+    name: Ingest + transform
+    needs: preflight
+    if: needs.preflight.outputs.configured == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      # Read by ingestion/config.py and dbt_project/profiles.yml (prod target)
+      DB_HOST: ${{ secrets.DB_HOST }}
+      DB_PORT: ${{ secrets.DB_PORT || '5432' }}
+      DB_NAME: ${{ secrets.DB_NAME }}
+      DB_USER: ${{ secrets.DB_USER }}
+      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+      # Read by psql and libpq (psycopg2); override with a repo variable if
+      # your provider does not use TLS.
+      PGHOST: ${{ secrets.DB_HOST }}
+      PGPORT: ${{ secrets.DB_PORT || '5432' }}
+      PGDATABASE: ${{ secrets.DB_NAME }}
+      PGUSER: ${{ secrets.DB_USER }}
+      PGPASSWORD: ${{ secrets.DB_PASSWORD }}
+      PGSSLMODE: ${{ vars.PGSSLMODE || 'require' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Ensure schemas exist
+        # init.sql is idempotent (IF NOT EXISTS), so this also bootstraps an
+        # empty database on the first run.
+        run: psql -v ON_ERROR_STOP=1 -f docker/init.sql
+
+      - name: Ingest new NHS files
+        id: ingest
+        run: python ingestion/load_raw.py
+
+      # The dbt steps still run when only ingestion reported a failure (one
+      # bad file), so files that did load reach the dashboard. The job still
+      # ends red.
+      - name: dbt deps
+        if: success() || steps.ingest.outcome == 'failure'
+        working-directory: dbt_project
+        run: dbt deps --profiles-dir .
+
+      - name: dbt build (models + tests)
+        id: build
+        if: success() || steps.ingest.outcome == 'failure'
+        working-directory: dbt_project
+        env:
+          FULL_REFRESH: ${{ inputs.full_refresh && '--full-refresh' || '' }}
+        run: dbt build --profiles-dir . --target prod $FULL_REFRESH
+
+      - name: dbt source freshness
+        # Errors if nothing new has loaded for 90 days (warns at 35), which
+        # catches a scraper that "succeeds" but no longer finds new files.
+        if: steps.build.outcome == 'success'
+        working-directory: dbt_project
+        run: dbt source freshness --profiles-dir . --target prod
+
+      - name: Upload dbt artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-artifacts-pipeline-${{ github.run_id }}
+          path: |
+            dbt_project/target/run_results.json
+            dbt_project/target/manifest.json
+            dbt_project/target/sources.json
+            dbt_project/logs/dbt.log
+          if-no-files-found: ignore
+          retention-days: 30

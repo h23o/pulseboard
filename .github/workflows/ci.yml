@@ -1,0 +1,164 @@
+# CI – runs on every push to main and every pull request.
+#
+#   python-tests   unit tests for normalise / fetch / load (no DB, no network)
+#   dbt-build      real loader → PostgreSQL 15 → dbt build, using fixture CSVs
+#   frontend       type-check + production build of the Next.js dashboard
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: pytest
+        run: pytest tests/ -v
+
+  dbt-build:
+    name: Load fixtures + dbt build (PostgreSQL 15)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: pulseboard
+          POSTGRES_USER: pulse
+          POSTGRES_PASSWORD: pulse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pulse -d pulseboard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # Read by ingestion/config.py and dbt_project/profiles.yml
+      DB_HOST: localhost
+      DB_PORT: "5432"
+      DB_NAME: pulseboard
+      DB_USER: pulse
+      DB_PASSWORD: pulse
+      # Read by psql
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGDATABASE: pulseboard
+      PGUSER: pulse
+      PGPASSWORD: pulse
+      FIXTURES: tests/fixtures/nhs_csv
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Create schemas and raw table
+        run: psql -v ON_ERROR_STOP=1 -f docker/init.sql
+
+      - name: Load fixture CSVs
+        run: python ingestion/load_raw.py --source-dir "$FIXTURES"
+
+      - name: Re-run loader (must insert nothing)
+        run: |
+          before=$(psql -tAc "select count(*) from raw.ae_attendances")
+          python ingestion/load_raw.py --source-dir "$FIXTURES"
+          after=$(psql -tAc "select count(*) from raw.ae_attendances")
+          echo "raw rows: before=$before after=$after"
+          if [ "$before" -ne "$after" ]; then
+            echo "::error::Loader is not idempotent: second run inserted $((after - before)) rows"
+            exit 1
+          fi
+
+      - name: dbt deps
+        working-directory: dbt_project
+        run: dbt deps --profiles-dir .
+
+      - name: dbt build (models + tests)
+        working-directory: dbt_project
+        run: dbt build --profiles-dir . --target ci
+
+      - name: dbt source freshness
+        working-directory: dbt_project
+        run: dbt source freshness --profiles-dir . --target ci
+
+      - name: Check mart contents
+        run: |
+          got=$(psql -tAc "select count(*) || '|' || count(distinct month_date) || '|' || count(distinct org_code) from marts.fct_ae_performance")
+          echo "fct_ae_performance rows|months|trusts = $got"
+          if [ "$got" != "12|4|3" ]; then
+            echo "::error::Expected 12 rows, 4 months, 3 trusts from fixtures; got $got"
+            exit 1
+          fi
+
+      - name: Upload dbt artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-artifacts-ci
+          path: |
+            dbt_project/target/run_results.json
+            dbt_project/target/manifest.json
+            dbt_project/target/sources.json
+            dbt_project/logs/dbt.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  frontend:
+    name: Frontend type-check + build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npm run build

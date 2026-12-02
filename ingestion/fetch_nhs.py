@@ -16,6 +16,7 @@ Re-running is safe: files that already exist are skipped (idempotent).
 import logging
 import re
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -146,11 +147,19 @@ def _download_file(session: requests.Session, url: str, dest: Path) -> None:
     requests.HTTPError if the server returns a non-2xx status code.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    response = session.get(url, timeout=_REQUEST_TIMEOUT, stream=True)
-    response.raise_for_status()
-    with dest.open("wb") as fh:
-        for chunk in response.iter_content(chunk_size=65_536):
-            fh.write(chunk)
+    # Write to a temporary sibling and rename on success, so an interrupted
+    # download never leaves a truncated CSV that later runs would treat as
+    # "already downloaded".
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        response = session.get(url, timeout=_REQUEST_TIMEOUT, stream=True)
+        response.raise_for_status()
+        with tmp.open("wb") as fh:
+            for chunk in response.iter_content(chunk_size=65_536):
+                fh.write(chunk)
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _collect_all_csv_urls(session: requests.Session, base_url: str) -> list[str]:
@@ -195,35 +204,75 @@ def _collect_all_csv_urls(session: requests.Session, base_url: str) -> list[str]
     return all_csv_urls
 
 
-def fetch_all_csvs(base_url: str = NHS_BASE_URL) -> list[Path]:
+@dataclass
+class FetchResult:
+    """Outcome of one crawl: files ready to load, and URLs that failed."""
+
+    paths: list[Path] = field(default_factory=list)
+    failed_urls: list[str] = field(default_factory=list)
+
+
+class NoCsvLinksFound(RuntimeError):
+    """Raised when the crawl discovers zero CSV links.
+
+    The NHS site always lists dozens of files, so an empty result means the
+    page structure changed and the year-page regex no longer matches.  This
+    must fail loudly in scheduled runs rather than "succeed" with no data.
+    """
+
+
+def fetch_all_csvs(
+    base_url: str = NHS_BASE_URL,
+    skip_filenames: set[str] | None = None,
+) -> FetchResult:
     """
     Crawl the NHS A&E statistics site, download any new CSV files, and
-    return a list of local file paths for all discovered CSVs.
+    return the local file paths for all discovered CSVs.
 
     The function is idempotent: calling it twice will not re-download files
     that already exist in ``RAW_DATA_DIR``.
 
     Parameters
     ----------
-    base_url: NHS A&E statistics landing page URL.  Defaults to the value
-              in config.NHS_BASE_URL.
+    base_url:       NHS A&E statistics landing page URL.  Defaults to the
+                    value in config.NHS_BASE_URL.
+    skip_filenames: Basenames to ignore entirely (not downloaded, not
+                    returned) — typically files already present in the raw
+                    table.  On an ephemeral CI runner with an empty
+                    ``data/raw/`` this means only newly published files are
+                    downloaded, instead of the full archive on every run.
 
     Returns
     -------
-    List of ``pathlib.Path`` objects pointing to the local CSV files
-    (both newly downloaded and pre-existing).
+    ``FetchResult`` whose ``paths`` are the local CSV files (both newly
+    downloaded and pre-existing, excluding skipped names) and whose
+    ``failed_urls`` lists downloads that errored.
+
+    Raises
+    ------
+    NoCsvLinksFound if the crawl finds no CSV links at all.
     """
+    skip_filenames = skip_filenames or set()
     session = _make_session()
 
     csv_urls = _collect_all_csv_urls(session, base_url)
     log.info("Total CSV URLs discovered: %d", len(csv_urls))
+    if not csv_urls:
+        raise NoCsvLinksFound(
+            f"No CSV links found under {base_url} – the NHS page layout may "
+            "have changed (check _YEAR_PAGE_RE)."
+        )
 
-    local_paths: list[Path] = []
+    result = FetchResult()
     downloaded = 0
     skipped = 0
+    already_loaded = 0
 
     for url in csv_urls:
         dest = _local_path_for(url)
+        if dest.name in skip_filenames:
+            already_loaded += 1
+            continue
         if dest.exists():
             log.debug("Skipping (already downloaded): %s", dest.name)
             skipped += 1
@@ -235,18 +284,22 @@ def fetch_all_csvs(base_url: str = NHS_BASE_URL) -> list[Path]:
                 time.sleep(_DOWNLOAD_DELAY_S)
             except requests.RequestException as exc:
                 log.warning("Failed to download %s: %s", url, exc)
+                result.failed_urls.append(url)
                 continue
-        local_paths.append(dest)
+        result.paths.append(dest)
 
     log.info(
-        "Complete. %d downloaded, %d already existed, %d total.",
+        "Complete. %d downloaded, %d already on disk, %d already loaded "
+        "(skipped), %d failed, %d to process.",
         downloaded,
         skipped,
-        len(local_paths),
+        already_loaded,
+        len(result.failed_urls),
+        len(result.paths),
     )
-    return local_paths
+    return result
 
 
 if __name__ == "__main__":
-    paths = fetch_all_csvs()
-    print(f"\n{len(paths)} CSV file(s) ready in {RAW_DATA_DIR}")
+    fetched = fetch_all_csvs()
+    print(f"\n{len(fetched.paths)} CSV file(s) ready in {RAW_DATA_DIR}")

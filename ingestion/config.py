@@ -8,6 +8,7 @@ python-dotenv).  No credentials are hard-coded here.
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from sqlalchemy.engine import URL
 
 # Load .env from the project root (two levels up from this file)
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -28,9 +29,16 @@ DB_NAME: str = os.getenv("DB_NAME", "pulseboard")
 DB_USER: str = os.getenv("DB_USER", "pulse")
 DB_PASSWORD: str = os.getenv("DB_PASSWORD", "pulse")
 
-DB_URL: str = (
-    f"postgresql+psycopg2://{DB_USER}:{DB_PASSWORD}"
-    f"@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+# URL.create escapes special characters, so generated passwords from hosted
+# Postgres providers (containing '@', '/', ':' …) work unmodified.  SSL is
+# controlled by libpq's standard PGSSLMODE env var (e.g. PGSSLMODE=require).
+DB_URL: URL = URL.create(
+    "postgresql+psycopg2",
+    username=DB_USER,
+    password=DB_PASSWORD,
+    host=DB_HOST,
+    port=int(DB_PORT),
+    database=DB_NAME,
 )
 
 # ── Local storage ───────────────────────────────────────────────────────────
