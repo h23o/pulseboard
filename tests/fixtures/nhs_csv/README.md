@@ -9,9 +9,13 @@ loader and dbt models against PostgreSQL without hitting the NHS website.
 | `fixture-era2-2018-12.csv` | Era 2 "Number of … over 4hrs" headers, `-` null markers |
 | `fixture-era3-2026-01.csv` | Era 3 headers, blank trailing row |
 | `fixture-era3-2026-02.csv` | Era 3 headers (second month, for window functions) |
+| `fixture-era3-2026-03-anomalies.csv` | Drift detection: RXX is **missing** and RJ1's attendances **drop ~65 %** |
 
-Each file yields exactly 3 trusts (RA9, RJ1, RXX), so the mart should contain
-12 rows across 4 months. CI asserts this.
+The first four files each yield 3 trusts (RA9, RJ1, RXX); the anomaly month
+yields 2, so the mart holds 14 rows across 5 months. CI asserts this, along
+with the detected eras in `ops.file_loads`, exactly two rows in
+`monitoring.dq_trust_anomalies` (RJ1 `attendance_drop`, RXX
+`missing_from_month`), and one warn-level test recorded in `ops.dbt_results`.
 
 Do not load these into a real database: the `fixture-` names keep them from
 colliding with real NHS filenames (the loader's idempotency key), but the rows

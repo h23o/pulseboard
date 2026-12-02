@@ -3,6 +3,9 @@
 #   crawl NHS England → load only new CSVs → dbt build (models + tests)
 #   → dbt source freshness
 #
+# Every run is recorded: ops.pipeline_runs / ops.file_loads (loader) and
+# ops.dbt_results (dbt hook), summarised by monitoring.pipeline_health.
+#
 # NHS England publishes monthly A&E figures on the second Thursday of each
 # month at 09:30 UK time.  Running daily at 10:17 UTC picks a release up the
 # same day, and is cheap on other days: the crawl reads ~10 index pages and
@@ -69,14 +72,12 @@ jobs:
       DB_NAME: ${{ secrets.DB_NAME }}
       DB_USER: ${{ secrets.DB_USER }}
       DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-      # Read by psql and libpq (psycopg2); override with a repo variable if
-      # your provider does not use TLS.
-      PGHOST: ${{ secrets.DB_HOST }}
-      PGPORT: ${{ secrets.DB_PORT || '5432' }}
-      PGDATABASE: ${{ secrets.DB_NAME }}
-      PGUSER: ${{ secrets.DB_USER }}
-      PGPASSWORD: ${{ secrets.DB_PASSWORD }}
+      # Read by libpq (psycopg2) and the dbt prod target; override with a repo
+      # variable if your provider does not use TLS.
       PGSSLMODE: ${{ vars.PGSSLMODE || 'require' }}
+      # Links this run's loader rows (ops.pipeline_runs) to its dbt rows
+      # (ops.dbt_results); see monitoring.pipeline_health.
+      PIPELINE_RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - uses: actions/checkout@v4
@@ -91,9 +92,9 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Ensure schemas exist
-        # init.sql is idempotent (IF NOT EXISTS), so this also bootstraps an
-        # empty database on the first run.
-        run: psql -v ON_ERROR_STOP=1 -f docker/init.sql
+        # Applies docker/init.sql (idempotent), so this bootstraps an empty
+        # database on the first run and adds new ops tables to existing ones.
+        run: python ingestion/load_raw.py --init-db
 
       - name: Ingest new NHS files
         id: ingest

@@ -8,7 +8,15 @@ CSV published by NHS England (2015 – present), transforms it through a dbt mod
 layer, and serves it from a Next.js server-component dashboard with direct PostgreSQL
 queries — no API layer, no caching indirection. A scheduled GitHub Actions
 workflow keeps the data current (crawl → load new files → `dbt build`), and every
-push runs the loader and dbt models against a real PostgreSQL in CI.
+push runs the loader and dbt models against a real PostgreSQL in CI. Every run
+is recorded (run metadata, per-file schema fingerprints, every dbt test result),
+and dbt monitoring models track drift such as missing trusts and sudden drops in
+attendances over time.
+
+- [docs/schema-evolution.md](docs/schema-evolution.md): how three incompatible NHS
+  CSV eras are mapped to one schema, tested, and guarded against the next change
+- [docs/data-quality.md](docs/data-quality.md): run history, drift metrics and
+  anomaly detection, with example queries
 
 ---
 
@@ -37,6 +45,8 @@ push runs the loader and dbt models against a real PostgreSQL in CI.
 │  raw.ae_attendances          append-only, TEXT columns, audit fields     │
 │  staging.stg_ae_attendances  dbt view – date parsing, casts, dedup      │
 │  marts.fct_ae_performance    dbt table – KPIs, bands, window functions   │
+│  ops.*                       append-only run / file / dbt-test history   │
+│  monitoring.*                dbt – drift metrics, anomalies, run health  │
 └─────────────────────────────────┬────────────────────────────────────────┘
                                   │  postgres npm (tagged-template SQL)
                                   ▼
@@ -122,8 +132,8 @@ Two GitHub Actions workflows. Both run the same entry points you run locally
 cron 10:17 UTC daily  (or manual "Run workflow", optional --full-refresh)
   │
   ├─ preflight          skip with a warning if DB secrets aren't configured
-  ├─ psql init.sql      idempotent; bootstraps an empty hosted database
-  ├─ load_raw.py        crawl NHS → download only files not yet in raw → load
+  ├─ load_raw --init-db apply init.sql (idempotent); bootstraps raw + ops tables
+  ├─ load_raw.py        crawl NHS → download only new files → load → ops.* run log
   ├─ dbt build          models + all data tests (runs even if one file failed)
   ├─ dbt source freshness   warn 35 days / error 90 days since last new load
   └─ upload run_results.json, manifest.json, dbt.log
@@ -141,6 +151,8 @@ How the run fails, so that problems show up instead of passing silently:
 |---|---|
 | A file fails to download, normalise or load | `load_raw.py` exits 1 and the job goes red; other files still load and `dbt build` still runs |
 | The NHS page layout changes and the crawl finds 0 CSV links | `NoCsvLinksFound` is raised and the job goes red |
+| NHS changes the CSV header layout | `SchemaDriftError`: the file isn't loaded and the job goes red; the new layout appears in `monitoring.schema_versions` ([details](docs/schema-evolution.md)) |
+| A trust disappears, or national volume is an outlier | Warn-level dbt test; the build passes but the warning is recorded in `ops.dbt_results` ([details](docs/data-quality.md)) |
 | The crawl "works" but finds nothing new for months | `dbt source freshness` warns at 35 days and fails at 90 |
 | A dbt data test fails (bad era conversion, duplicate trust-month) | `dbt build` goes red |
 | A crash in the middle of loading a file | That file's insert is rolled back as one transaction, so the next run retries it |
@@ -159,8 +171,31 @@ Runs on every push to `main` and every pull request:
 | Job | What it proves |
 |---|---|
 | **Python unit tests** | `pytest`: normalisation across all three CSV eras, link discovery, skipping already-loaded files, atomic downloads, loader idempotency and rollback, exit codes |
-| **Load fixtures + dbt build** | Starts PostgreSQL 15 and applies `init.sql`. Loads [synthetic fixture CSVs](tests/fixtures/nhs_csv/) covering every era with the real loader, then runs it **again and asserts zero new rows**. Then runs `dbt build` (models and all tests) and `dbt source freshness`, and checks the mart holds the expected 12 rows / 4 months / 3 trusts |
+| **Load fixtures + dbt build** | Starts PostgreSQL 15 and applies `init.sql`. Loads [synthetic fixture CSVs](tests/fixtures/nhs_csv/) covering every era with the real loader, then runs it **again and asserts zero new rows**. Then runs `dbt build` (models and all tests) and `dbt source freshness`. Asserts the mart contents, the eras recorded in `ops.file_loads`, that the planted anomalies are detected (a missing trust and a ~65 % drop), and that the resulting warning is recorded in `ops.dbt_results` |
 | **Frontend** | `npm ci`, `tsc --noEmit`, `next build` |
+
+---
+
+## Data quality & pipeline health over time
+
+Checks in a single run catch bad rows. To see how the pipeline and the data
+behave *over time*, every run also leaves a record:
+
+| Table | Written by | One row per | Answers |
+|---|---|---|---|
+| `ops.pipeline_runs` | loader | run | Did it run, when, what loaded, why it failed |
+| `ops.file_loads` | loader | file per run | Detected era, header fingerprint, ignored headers, rows dropped, trusts, attendances |
+| `ops.dbt_results` | dbt `on-run-end` hook | model/test per invocation | Every test outcome, including warnings, over time |
+| `monitoring.dq_monthly_metrics` | dbt | data month | Trusts missing / new, gaps, MoM change, z-score vs trailing 12 months |
+| `monitoring.dq_trust_anomalies` | dbt | trust-month anomaly | Attendance drops / spikes, 4-hour swings, trusts missing from a month |
+| `monitoring.pipeline_health` | dbt (view) | pipeline run | Loader + dbt outcome, `overall_status` success / warn / failed |
+| `monitoring.schema_versions` | dbt (view) | header layout | Every NHS header layout ever seen, and whether it loaded |
+
+Warn-level tests on the latest month (trust coverage, attendance outliers,
+skipped months) don't block the build, but their outcome is kept in
+`ops.dbt_results`. `make health` prints recent runs and the latest month's
+metrics. Thresholds, queries and backfill notes are in
+[docs/data-quality.md](docs/data-quality.md).
 
 ---
 
@@ -186,7 +221,10 @@ pulseboard/
 ├── .github/workflows/
 │   ├── ci.yml                  Tests + fixture load + dbt build + frontend build
 │   └── pipeline.yml            Scheduled daily ingest → dbt build → freshness
-├── Makefile                    test / ingest / transform / pipeline
+├── Makefile                    test / db-init / ingest / transform / pipeline / health
+├── docs/
+│   ├── schema-evolution.md     How the three NHS CSV eras are unified and tested
+│   └── data-quality.md         Run history, drift metrics, anomaly detection
 ├── docker-compose.yml          PostgreSQL 15 container
 ├── docker/
 │   └── init.sql                Schema creation (raw, staging, marts)
@@ -196,8 +234,9 @@ pulseboard/
 ├── ingestion/
 │   ├── config.py               NHS_BASE_URL, DB_URL, COLUMN_ALIASES
 │   ├── fetch_nhs.py            Two-level NHS website scraper
-│   ├── normalise.py            Era detection + column normalisation
-│   └── load_raw.py             Idempotent loader → raw.ae_attendances
+│   ├── normalise.py            Era detection + column normalisation + drift guard
+│   ├── load_raw.py             Idempotent loader → raw.ae_attendances
+│   └── run_log.py              Run / file metadata → ops schema
 │
 ├── dbt_project/
 │   ├── dbt_project.yml
@@ -205,23 +244,31 @@ pulseboard/
 │   ├── packages.yml            dbt-utils ≥1.1.0
 │   ├── macros/
 │   │   ├── safe_divide.sql
-│   │   └── generate_schema_name.sql
+│   │   ├── generate_schema_name.sql
+│   │   └── log_dbt_results.sql     on-run-end → ops.dbt_results
 │   ├── models/
 │   │   ├── staging/
 │   │   │   ├── stg_ae_attendances.sql
 │   │   │   └── stg_ae_attendances.yml
-│   │   └── marts/
-│   │       ├── fct_ae_performance.sql
-│   │       ├── dim_trusts.sql
-│   │       └── dim_dates.sql
+│   │   ├── marts/
+│   │   │   ├── fct_ae_performance.sql
+│   │   │   ├── dim_trusts.sql
+│   │   │   └── dim_dates.sql
+│   │   └── monitoring/             Drift metrics, anomalies, run health
+│   │       ├── dq_monthly_metrics.sql
+│   │       ├── dq_trust_anomalies.sql
+│   │       ├── pipeline_health.sql
+│   │       └── schema_versions.sql
 │   └── tests/
-│       └── assert_4hr_rate_between_0_100.sql
+│       ├── assert_4hr_rate_between_0_100.sql
+│       └── monitoring/             Warn-level drift tests on the latest month
 │
 ├── tests/
 │   ├── conftest.py
 │   ├── test_ingestion.py       Normalisation unit tests
 │   ├── test_pipeline.py        Scraper + loader orchestration tests
-│   └── fixtures/nhs_csv/       Synthetic CSVs (all 3 eras) loaded by CI
+│   ├── test_schema_evolution.py  Era-mapping contract + cross-era equivalence
+│   └── fixtures/nhs_csv/       Synthetic CSVs (all 3 eras + an anomaly month) loaded by CI
 │
 └── frontend/
     ├── lib/
@@ -273,7 +320,11 @@ mapping and converts in-place:
 type1_4hr = type1_att − type1_over4hr
 ```
 
-All three eras produce an identical 9-column output before loading.
+All three eras produce an identical 9-column output before loading. A file
+whose headers match no known era raises `SchemaDriftError` instead of loading
+NULLs. The full mapping, where each concern is handled, how it's tested, and a
+runbook for the next format change are in
+**[docs/schema-evolution.md](docs/schema-evolution.md)**.
 
 ### Problem 2 — Two date string formats
 
@@ -339,6 +390,10 @@ pages.
 
 ## dbt test results
 
+Core staging and mart tests (excerpt from before the monitoring layer was
+added; `dbt build` now also runs the monitoring tests described in
+[docs/data-quality.md](docs/data-quality.md)):
+
 ```
 $ dbt test
 
@@ -373,33 +428,53 @@ PASS=4  WARN=0  ERROR=0  SKIP=0  TOTAL=4
 ```
 $ pytest tests/ -v
 
-collected 20 items
+collected 36 items
 
-tests/test_ingestion.py::test_dash_values_become_none                    PASSED
-tests/test_ingestion.py::test_header_rows_are_dropped                    PASSED
-tests/test_ingestion.py::test_column_aliases_era2_format                 PASSED
-tests/test_ingestion.py::test_column_aliases_era3_format                 PASSED
-tests/test_ingestion.py::test_latin1_encoding_does_not_crash             PASSED
-tests/test_ingestion.py::test_output_columns_are_complete                PASSED
-tests/test_pipeline.py::test_year_subpage_links_are_found_and_deduplicated PASSED
-tests/test_pipeline.py::test_csv_links_are_absolute_and_deduplicated     PASSED
-tests/test_pipeline.py::test_fetch_skips_files_already_loaded            PASSED
-tests/test_pipeline.py::test_fetch_records_failed_downloads              PASSED
-tests/test_pipeline.py::test_fetch_raises_when_no_csv_links              PASSED
-tests/test_pipeline.py::test_interrupted_download_leaves_no_partial_file PASSED
-tests/test_pipeline.py::test_ci_fixtures_normalise_to_three_trusts[...]  PASSED (x4)
-tests/test_pipeline.py::test_loader_is_idempotent                        PASSED
-tests/test_pipeline.py::test_failed_load_rolls_back_so_file_is_retried   PASSED
-tests/test_pipeline.py::test_main_exits_nonzero_when_a_file_fails        PASSED
-tests/test_pipeline.py::test_main_exits_zero_on_clean_run                PASSED
+tests/test_ingestion.py::test_dash_values_become_none                                    PASSED
+tests/test_ingestion.py::test_header_rows_are_dropped                                    PASSED
+tests/test_ingestion.py::test_column_aliases_era2_format                                 PASSED
+tests/test_ingestion.py::test_column_aliases_era3_format                                 PASSED
+tests/test_ingestion.py::test_latin1_encoding_does_not_crash                             PASSED
+tests/test_ingestion.py::test_output_columns_are_complete                                PASSED
+tests/test_pipeline.py::test_year_subpage_links_are_found_and_deduplicated               PASSED
+tests/test_pipeline.py::test_csv_links_are_absolute_and_deduplicated                     PASSED
+tests/test_pipeline.py::test_fetch_skips_files_already_loaded                            PASSED
+tests/test_pipeline.py::test_fetch_records_failed_downloads                              PASSED
+tests/test_pipeline.py::test_fetch_raises_when_no_csv_links                              PASSED
+tests/test_pipeline.py::test_interrupted_download_leaves_no_partial_file                 PASSED
+tests/test_pipeline.py::test_fixture_list_is_complete                                    PASSED
+tests/test_pipeline.py::test_ci_fixtures_normalise[fixture-era1-2017-03.csv]             PASSED
+tests/test_pipeline.py::test_ci_fixtures_normalise[fixture-era2-2018-12.csv]             PASSED
+tests/test_pipeline.py::test_ci_fixtures_normalise[fixture-era3-2026-01.csv]             PASSED
+tests/test_pipeline.py::test_ci_fixtures_normalise[fixture-era3-2026-02.csv]             PASSED
+tests/test_pipeline.py::test_ci_fixtures_normalise[fixture-era3-2026-03-anomalies.csv]   PASSED
+tests/test_pipeline.py::test_loader_is_idempotent                                        PASSED
+tests/test_pipeline.py::test_failed_load_rolls_back_so_file_is_retried                   PASSED
+tests/test_pipeline.py::test_main_exits_nonzero_on_schema_drift                          PASSED
+tests/test_pipeline.py::test_main_exits_zero_on_clean_run                                PASSED
+tests/test_pipeline.py::test_run_metadata_is_recorded                                    PASSED
+tests/test_pipeline.py::test_crashed_run_is_recorded_as_failed                           PASSED
+tests/test_pipeline.py::test_download_failures_are_recorded                              PASSED
+tests/test_schema_evolution.py::test_no_header_is_claimed_by_two_eras                    PASSED
+tests/test_schema_evolution.py::test_alias_keys_are_normalised                           PASSED
+tests/test_schema_evolution.py::test_each_era_covers_all_measures[era1-expected0]        PASSED
+tests/test_schema_evolution.py::test_each_era_covers_all_measures[era2-expected1]        PASSED
+tests/test_schema_evolution.py::test_each_era_covers_all_measures[era3-expected2]        PASSED
+tests/test_schema_evolution.py::test_same_numbers_normalise_identically_in_every_era     PASSED
+tests/test_schema_evolution.py::test_era_is_detected_for_each_format                     PASSED
+tests/test_schema_evolution.py::test_detect_era_unknown_when_nothing_matches             PASSED
+tests/test_schema_evolution.py::test_fingerprint_ignores_case_and_padding_but_not_layout PASSED
+tests/test_schema_evolution.py::test_ignored_headers_are_reported_as_unmapped            PASSED
+tests/test_schema_evolution.py::test_renamed_measure_column_raises_schema_drift          PASSED
 
-20 passed
+36 passed
 ```
 
 Tests are self-contained, with no database or network connection required.
 Normalisation tests write temporary CSVs and assert on `normalise_csv()` output.
-Scraper tests fake HTTP. Loader tests run `load_raw` against SQLite with an
-attached `raw` schema. The PostgreSQL path is covered by the CI `dbt-build` job.
+Scraper tests fake HTTP. Loader tests run `load_raw` against SQLite with
+attached `raw` and `ops` schemas. Schema-evolution tests check the era alias map
+and that the same numbers in all three formats normalise identically. The PostgreSQL path is covered by the CI `dbt-build` job.
 
 ---
 

@@ -125,37 +125,67 @@ def test_interrupted_download_leaves_no_partial_file(tmp_path):
 
 # ── Fixtures normalise cleanly (same files CI loads into PostgreSQL) ─────────
 
+# March 2026 deliberately omits RXX (and RJ1's attendances collapse) so CI can
+# check the dbt anomaly models detect a missing trust and a sudden drop.
+EXPECTED_TRUSTS = {
+    "fixture-era1-2017-03.csv": ["RA9", "RJ1", "RXX"],
+    "fixture-era2-2018-12.csv": ["RA9", "RJ1", "RXX"],
+    "fixture-era3-2026-01.csv": ["RA9", "RJ1", "RXX"],
+    "fixture-era3-2026-02.csv": ["RA9", "RJ1", "RXX"],
+    "fixture-era3-2026-03-anomalies.csv": ["RA9", "RJ1"],
+}
+FIXTURE_ROWS = sum(len(v) for v in EXPECTED_TRUSTS.values())  # 14
 
-@pytest.mark.parametrize("path", sorted(FIXTURE_DIR.glob("*.csv")), ids=lambda p: p.name)
-def test_ci_fixtures_normalise_to_three_trusts(path):
-    df = normalise_csv(path)
-    assert sorted(df["org_code"]) == ["RA9", "RJ1", "RXX"]
+
+def test_fixture_list_is_complete():
+    assert {p.name for p in FIXTURE_DIR.glob("*.csv")} == set(EXPECTED_TRUSTS)
+
+
+@pytest.mark.parametrize("name", sorted(EXPECTED_TRUSTS))
+def test_ci_fixtures_normalise(name):
+    df = normalise_csv(FIXTURE_DIR / name)
+    assert sorted(df["org_code"]) == EXPECTED_TRUSTS[name]
     att = pd.to_numeric(df["type1_att"])
     within = pd.to_numeric(df["type1_4hr"])
     assert ((within >= 0) & (within <= att)).all()
 
 
-# ── Loader: idempotency and exit codes ───────────────────────────────────────
+# ── Loader: idempotency, exit codes and run metadata ─────────────────────────
+
+_SQLITE_DDL = [
+    "CREATE TABLE raw.ae_attendances ("
+    " _ingested_at TEXT, _source_file TEXT, period TEXT,"
+    " org_code TEXT, org_name TEXT,"
+    " type1_att TEXT, type1_4hr TEXT, type2_att TEXT, type2_4hr TEXT,"
+    " other_att TEXT, other_4hr TEXT)",
+    "CREATE TABLE ops.pipeline_runs ("
+    " run_id TEXT PRIMARY KEY, pipeline_run_id TEXT NOT NULL, started_at TEXT NOT NULL,"
+    " finished_at TEXT, status TEXT NOT NULL, mode TEXT NOT NULL, trigger TEXT,"
+    " git_sha TEXT, files_seen INTEGER, files_loaded INTEGER, files_skipped INTEGER,"
+    " rows_inserted INTEGER, failure_count INTEGER, failures TEXT, error TEXT)",
+    "CREATE TABLE ops.file_loads ("
+    " run_id TEXT NOT NULL, source_file TEXT NOT NULL, processed_at TEXT NOT NULL,"
+    " status TEXT NOT NULL, era TEXT, header_fingerprint TEXT, unmapped_columns TEXT,"
+    " rows_read INTEGER, rows_dropped INTEGER, rows_loaded INTEGER, trusts INTEGER,"
+    " total_attendances INTEGER, periods TEXT, error TEXT)",
+]
 
 
 @pytest.fixture
 def sqlite_engine(monkeypatch, tmp_path):
-    """SQLite engine with a ``raw`` schema mirroring docker/init.sql."""
+    """SQLite engine with ``raw`` and ``ops`` schemas mirroring docker/init.sql."""
     engine = create_engine(f"sqlite:///{tmp_path / 'main.db'}")
 
     @event.listens_for(engine, "connect")
-    def attach_raw(dbapi_conn, _):
+    def attach_schemas(dbapi_conn, _):
         dbapi_conn.execute(f"ATTACH DATABASE '{tmp_path / 'raw.db'}' AS raw")
+        dbapi_conn.execute(f"ATTACH DATABASE '{tmp_path / 'ops.db'}' AS ops")
 
     with engine.begin() as conn:
-        conn.execute(text(
-            "CREATE TABLE raw.ae_attendances ("
-            " _ingested_at TEXT, _source_file TEXT, period TEXT,"
-            " org_code TEXT, org_name TEXT,"
-            " type1_att TEXT, type1_4hr TEXT, type2_att TEXT, type2_4hr TEXT,"
-            " other_att TEXT, other_4hr TEXT)"
-        ))
+        for ddl in _SQLITE_DDL:
+            conn.execute(text(ddl))
     monkeypatch.setattr(load_raw, "_get_engine", lambda: engine)
+    monkeypatch.delenv("PIPELINE_RUN_ID", raising=False)
     return engine
 
 
@@ -164,20 +194,23 @@ def _row_count(engine) -> int:
         return conn.execute(text("SELECT COUNT(*) FROM raw.ae_attendances")).scalar()
 
 
+def _query(engine, sql: str) -> list[dict]:
+    with engine.connect() as conn:
+        return [dict(r._mapping) for r in conn.execute(text(sql))]
+
+
 def test_loader_is_idempotent(sqlite_engine):
     first = load_raw.run(source_dir=FIXTURE_DIR)
-    assert first.files_loaded == 4
-    assert first.rows_inserted == 12
-    assert _row_count(sqlite_engine) == 12
+    assert first.files_loaded == 5
+    assert first.rows_inserted == FIXTURE_ROWS
+    assert _row_count(sqlite_engine) == FIXTURE_ROWS
 
     second = load_raw.run(source_dir=FIXTURE_DIR)
     assert second.rows_inserted == 0
-    assert second.files_skipped == 4
-    assert _row_count(sqlite_engine) == 12
+    assert second.files_skipped == 5
+    assert _row_count(sqlite_engine) == FIXTURE_ROWS
 
-    assert load_raw.loaded_source_files(sqlite_engine) == {
-        p.name for p in FIXTURE_DIR.glob("*.csv")
-    }
+    assert load_raw.loaded_source_files(sqlite_engine) == set(EXPECTED_TRUSTS)
 
 
 def test_failed_load_rolls_back_so_file_is_retried(sqlite_engine, monkeypatch):
@@ -198,26 +231,98 @@ def test_failed_load_rolls_back_so_file_is_retried(sqlite_engine, monkeypatch):
     assert load_raw.load_to_raw(normalise_csv(path), source_file=path.name) == 3
 
 
-def test_main_exits_nonzero_when_a_file_fails(sqlite_engine, tmp_path, monkeypatch):
+def test_main_exits_nonzero_on_schema_drift(sqlite_engine, tmp_path, monkeypatch):
     src = tmp_path / "src"
     src.mkdir()
     (src / "good.csv").write_bytes((FIXTURE_DIR / "fixture-era3-2026-01.csv").read_bytes())
-    (src / "bad.csv").write_text("x")
-
-    def flaky_normalise(path):
-        if path.name == "bad.csv":
-            raise KeyError("unrecognised format")
-        return normalise_csv(path)
-
-    monkeypatch.setattr(load_raw, "normalise_csv", flaky_normalise)
+    # A header layout NHS has never used: no alias matches.
+    (src / "new-format.csv").write_text(
+        "Reporting Month,Provider Code,Arrivals Type 1,Seen Within Target Type 1\n"
+        "2026-04,RJ1,1000,900\n"
+    )
     summary_file = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
 
     assert load_raw.main(["--source-dir", str(src)]) == 1
-    # The good file still loads; the failure is reported, not swallowed.
+    # The good file still loads; the bad one is reported, not swallowed,
+    # and none of its rows reach the raw table.
     assert _row_count(sqlite_engine) == 3
-    assert "process: bad.csv" in summary_file.read_text()
+    assert "process: new-format.csv" in summary_file.read_text()
+
+    [bad] = _query(sqlite_engine, "SELECT * FROM ops.file_loads WHERE source_file = 'new-format.csv'")
+    assert bad["status"] == "failed"
+    assert bad["era"] == "unknown"
+    assert "SchemaDriftError" in bad["error"]
+    assert "arrivals type 1" in bad["unmapped_columns"]
 
 
 def test_main_exits_zero_on_clean_run(sqlite_engine):
     assert load_raw.main(["--source-dir", str(FIXTURE_DIR)]) == 0
+
+
+def test_run_metadata_is_recorded(sqlite_engine, monkeypatch):
+    monkeypatch.setenv("PIPELINE_RUN_ID", "gh-123-1")
+    load_raw.run(source_dir=FIXTURE_DIR)
+    load_raw.run(source_dir=FIXTURE_DIR)
+
+    runs = _query(sqlite_engine, "SELECT * FROM ops.pipeline_runs ORDER BY started_at")
+    assert [r["status"] for r in runs] == ["success", "success"]
+    assert [r["rows_inserted"] for r in runs] == [FIXTURE_ROWS, 0]
+    assert {r["pipeline_run_id"] for r in runs} == {"gh-123-1"}
+    assert all(r["finished_at"] for r in runs)
+
+    files = _query(
+        sqlite_engine,
+        "SELECT * FROM ops.file_loads WHERE run_id = '%s' ORDER BY source_file" % runs[0]["run_id"],
+    )
+    assert [f["status"] for f in files] == ["loaded"] * 5
+    assert {f["source_file"]: f["era"] for f in files} == {
+        "fixture-era1-2017-03.csv": "era1",
+        "fixture-era2-2018-12.csv": "era2",
+        "fixture-era3-2026-01.csv": "era3",
+        "fixture-era3-2026-02.csv": "era3",
+        "fixture-era3-2026-03-anomalies.csv": "era3",
+    }
+    era1 = files[0]
+    assert era1["rows_dropped"] == 2          # repeated header row + TOTAL row
+    assert era1["trusts"] == 3
+    assert era1["total_attendances"] == 5200 + 1400 + 14100 + 820 + 3900 + 6100 + 0 + 900
+    # Same layout → same fingerprint; different era → different fingerprint.
+    fps = {f["source_file"]: f["header_fingerprint"] for f in files}
+    assert fps["fixture-era3-2026-01.csv"] == fps["fixture-era3-2026-02.csv"]
+    assert fps["fixture-era1-2017-03.csv"] != fps["fixture-era3-2026-01.csv"]
+
+    second_run = _query(
+        sqlite_engine,
+        "SELECT status FROM ops.file_loads WHERE run_id = '%s'" % runs[1]["run_id"],
+    )
+    assert {f["status"] for f in second_run} == {"already_loaded"}
+
+
+def test_crashed_run_is_recorded_as_failed(sqlite_engine, monkeypatch):
+    def no_links(**kwargs):
+        raise fetch_nhs.NoCsvLinksFound("layout changed")
+
+    monkeypatch.setattr(load_raw, "fetch_all_csvs", no_links)
+    with pytest.raises(fetch_nhs.NoCsvLinksFound):
+        load_raw.run()
+
+    [run] = _query(sqlite_engine, "SELECT * FROM ops.pipeline_runs")
+    assert run["status"] == "failed"
+    assert run["mode"] == "crawl"
+    assert "NoCsvLinksFound: layout changed" in run["error"]
+    assert run["finished_at"]
+
+
+def test_download_failures_are_recorded(sqlite_engine, monkeypatch):
+    monkeypatch.setattr(
+        load_raw,
+        "fetch_all_csvs",
+        lambda **kw: fetch_nhs.FetchResult(
+            paths=[], failed_urls=["https://example.test/Monthly-AE-April-2026.csv"]
+        ),
+    )
+    summary = load_raw.run()
+    assert summary.failures == ["download: https://example.test/Monthly-AE-April-2026.csv"]
+    [f] = _query(sqlite_engine, "SELECT * FROM ops.file_loads")
+    assert (f["source_file"], f["status"]) == ("Monthly-AE-April-2026.csv", "download_failed")

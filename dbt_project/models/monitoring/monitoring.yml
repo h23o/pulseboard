@@ -1,0 +1,65 @@
+version: 2
+
+models:
+  - name: dq_monthly_metrics
+    description: >
+      National data-quality and drift metrics per data month: trust coverage
+      (missing / new trusts, gaps), attendance volume (MoM change, z-score vs
+      trailing 12 months) and completeness. See docs/data-quality.md.
+    columns:
+      - name: month_date
+        tests: [unique, not_null]
+      - name: trusts_missing
+        description: "Trusts present in the previous reported month but absent in this one."
+      - name: trusts_new
+        description: "Trusts present in this month but absent in the previous reported month."
+      - name: trust_coverage_ratio
+        description: "trusts_reporting / prev_trusts_reporting."
+      - name: attendances_zscore
+        description: "(attendances − trailing 12m mean) / trailing 12m stddev."
+      - name: is_trust_coverage_drop
+        description: "trust_coverage_ratio below var dq_trust_coverage_min_ratio."
+      - name: is_attendance_anomaly
+        description: "|attendances_zscore| above var dq_attendance_z_threshold (with enough history)."
+      - name: is_month_gap
+        description: "One or more calendar months missing since the previous reported month."
+
+  - name: dq_trust_anomalies
+    description: >
+      Trust-months that break from the trust's own history: attendance drops
+      and spikes, 4-hour % swings, and trusts missing from a month.
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [month_date, org_code, anomaly_type]
+    columns:
+      - name: anomaly_type
+        tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [attendance_drop, attendance_spike, performance_swing, missing_from_month]
+      - name: change
+        description: "Percent change vs baseline, or percentage-point change for performance_swing."
+
+  - name: pipeline_health
+    description: >
+      One row per pipeline run combining ingestion (ops.pipeline_runs,
+      ops.file_loads) and dbt outcomes (ops.dbt_results), with an
+      overall_status of success / warn / failed / running.
+    columns:
+      - name: pipeline_run_id
+        tests: [unique, not_null]
+      - name: overall_status
+        tests:
+          - accepted_values:
+              arguments:
+                values: [success, warn, failed, running]
+
+  - name: schema_versions
+    description: >
+      Registry of every distinct source header layout (fingerprint) seen by
+      the loader, with its detected era and any failed loads.
+    columns:
+      - name: header_fingerprint
+        tests: [unique, not_null]

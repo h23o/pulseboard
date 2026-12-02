@@ -1,7 +1,8 @@
 # CI – runs on every push to main and every pull request.
 #
 #   python-tests   unit tests for normalise / fetch / load (no DB, no network)
-#   dbt-build      real loader → PostgreSQL 15 → dbt build, using fixture CSVs
+#   dbt-build      real loader → PostgreSQL 15 → dbt build, using fixture CSVs;
+#                  asserts run metadata (ops.*) and drift detection (monitoring.*)
 #   frontend       type-check + production build of the Next.js dashboard
 name: CI
 
@@ -72,6 +73,8 @@ jobs:
       PGUSER: pulse
       PGPASSWORD: pulse
       FIXTURES: tests/fixtures/nhs_csv
+      # Links loader rows (ops.pipeline_runs) to dbt rows (ops.dbt_results)
+      PIPELINE_RUN_ID: ci-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +88,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Create schemas and raw table
+      - name: Create schemas and tables (as the Docker entrypoint does)
         run: psql -v ON_ERROR_STOP=1 -f docker/init.sql
 
       - name: Load fixture CSVs
@@ -114,14 +117,42 @@ jobs:
         working-directory: dbt_project
         run: dbt source freshness --profiles-dir . --target ci
 
-      - name: Check mart contents
+      - name: Check marts, run metadata and drift detection
         run: |
-          got=$(psql -tAc "select count(*) || '|' || count(distinct month_date) || '|' || count(distinct org_code) from marts.fct_ae_performance")
-          echo "fct_ae_performance rows|months|trusts = $got"
-          if [ "$got" != "12|4|3" ]; then
-            echo "::error::Expected 12 rows, 4 months, 3 trusts from fixtures; got $got"
-            exit 1
-          fi
+          fail=0
+          check() {  # check <label> <expected> <sql>
+            got=$(psql -tAc "$3")
+            if [ "$got" = "$2" ]; then
+              echo "✓ $1 = $got"
+            else
+              echo "::error::$1: expected '$2', got '$got'"
+              fail=1
+            fi
+          }
+
+          # Marts: 5 fixture months; March 2026 deliberately has 2 of 3 trusts
+          check "fct rows|months|trusts" "14|5|3" \
+            "select count(*) || '|' || count(distinct month_date) || '|' || count(distinct org_code) from marts.fct_ae_performance"
+
+          # Run metadata written by the loader (two runs: load, then idempotent re-run)
+          check "loader runs (status:rows)" "success:14,success:0" \
+            "select string_agg(status || ':' || rows_inserted, ',' order by started_at) from ops.pipeline_runs"
+          check "eras detected in loaded files" "era1:1,era2:1,era3:3" \
+            "select string_agg(era || ':' || n, ',' order by era) from (select era, count(*) n from ops.file_loads where status = 'loaded' group by era) t"
+
+          # Drift detection on the March 2026 anomaly fixture
+          check "trust anomalies" "RJ1:attendance_drop,RXX:missing_from_month" \
+            "select string_agg(org_code || ':' || anomaly_type, ',' order by org_code) from monitoring.dq_trust_anomalies"
+          check "latest month trusts_missing|coverage_drop" "1|true" \
+            "select trusts_missing || '|' || is_trust_coverage_drop from monitoring.dq_monthly_metrics where is_latest_month"
+
+          # dbt results history: the coverage test warns (does not fail the build)
+          check "dbt tests recorded warn|fail" "1|0" \
+            "select count(*) filter (where status = 'warn') || '|' || count(*) filter (where status in ('fail', 'error')) from ops.dbt_results where resource_type = 'test'"
+          check "pipeline_health overall_status" "warn" \
+            "select string_agg(overall_status, ',') from monitoring.pipeline_health"
+
+          exit $fail
 
       - name: Upload dbt artifacts
         if: always()

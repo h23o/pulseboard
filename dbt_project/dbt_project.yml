@@ -29,5 +29,32 @@ models:
       +materialized: table
       +schema: marts
 
+    # Data-quality / drift metrics and pipeline health (docs/data-quality.md)
+    monitoring:
+      +materialized: table
+      +schema: monitoring
+
+# ── Run history ─────────────────────────────────────────────────────────────
+# Every dbt invocation appends one row per model/test to ops.dbt_results, so
+# test outcomes (including warnings) can be inspected over time.
+on-run-start:
+  - "{{ require_ops_schema() }}"
+on-run-end:
+  - "{{ log_dbt_results(results) }}"
+
+# ── Drift / anomaly thresholds (override with --vars) ───────────────────────
+vars:
+  # Trust-level (monitoring.dq_trust_anomalies)
+  dq_baseline_months: 6              # trailing reported months used as baseline
+  dq_min_baseline_months: 3          # need at least this many to judge a trust
+  dq_min_baseline_attendances: 500   # ignore tiny units where % swings are noise
+  dq_trust_drop_ratio: 0.4           # ≥40 % below baseline → attendance_drop
+  dq_trust_spike_ratio: 1.0          # ≥100 % above baseline → attendance_spike
+  dq_pct_swing_points: 20            # 4-hr % moves ≥20 points vs baseline
+  # Month-level (monitoring.dq_monthly_metrics)
+  dq_trust_coverage_min_ratio: 0.9   # latest month must have ≥90 % of prior trusts
+  dq_attendance_z_threshold: 3       # |z| of national attendances vs trailing 12m
+  dq_min_trailing_months: 6          # months of history needed before z is judged
+
 # Note: source freshness thresholds are configured in
 # models/staging/stg_ae_attendances.yml under the sources: block.

@@ -16,14 +16,24 @@ type2_att   TEXT   Type 2 (Single-specialty) total attendances
 type2_4hr   TEXT   Type 2 attendances within 4 hours
 other_att   TEXT   Other A&E total attendances
 other_4hr   TEXT   Other A&E attendances within 4 hours
+
+Schema drift
+────────────
+``normalise_csv_with_report`` also returns a ``NormaliseReport`` (detected
+era, a fingerprint of the raw header row, unmapped headers, rows dropped)
+that the loader stores in ops.file_loads.  If a file's headers no longer map
+to the required canonical columns, ``SchemaDriftError`` is raised instead of
+silently loading rows of NULLs.  See docs/schema-evolution.md.
 """
 
+import hashlib
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
-from config import COLUMN_ALIASES
+from config import COLUMN_ALIASES, ERA_ALIASES
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +55,48 @@ _OVER4_COLS = {"type1_over4hr", "type2_over4hr", "other_over4hr"}
 
 # Values that represent NULL / missing in NHS files
 _NULL_MARKERS = {"-", "–", "—", "n/a", "na", "null", ""}
+
+# Canonical columns a file must provide (after alias mapping and the
+# over→within conversion) for its rows to be meaningful.  Type 2 / Other are
+# optional because some trusts have no such departments, but the headers for
+# Type 1 are present in every known era.
+REQUIRED_COLUMNS = ("period", "org_code", "type1_att", "type1_4hr")
+
+
+@dataclass
+class NormaliseReport:
+    """What normalisation observed about one file (stored in ops.file_loads)."""
+
+    era: str                      # era1 | era2 | era3 | unknown
+    header_fingerprint: str       # sha1 of the normalised raw header row
+    unmapped_columns: list[str] = field(default_factory=list)
+    rows_read: int = 0
+    rows_dropped: int = 0
+    rows_out: int = 0
+
+
+class SchemaDriftError(ValueError):
+    """Raised when a file's headers do not map to the required columns."""
+
+    def __init__(self, message: str, report: NormaliseReport):
+        super().__init__(message)
+        self.report = report
+
+
+def detect_era(raw_columns: list[str]) -> str:
+    """
+    Return the era whose alias set matches the most of *raw_columns*
+    (lower-cased, stripped headers), or ``"unknown"`` if none match.
+    """
+    cols = set(raw_columns)
+    scores = {era: len(cols & aliases.keys()) for era, aliases in ERA_ALIASES.items()}
+    best = max(scores, key=scores.get)
+    return best if scores[best] > 0 else "unknown"
+
+
+def header_fingerprint(raw_columns: list[str]) -> str:
+    """Short stable hash of a header row; a new value means a new layout."""
+    return hashlib.sha1("|".join(raw_columns).encode("utf-8")).hexdigest()[:12]
 
 
 def _try_read_csv(filepath: Path) -> pd.DataFrame:
@@ -155,6 +207,20 @@ def normalise_csv(filepath: str | Path) -> pd.DataFrame:
     """
     Read a raw NHS A&E CSV file and return a clean, normalised DataFrame.
 
+    Thin wrapper over ``normalise_csv_with_report`` for callers that only
+    need the data.
+    """
+    df, _ = normalise_csv_with_report(filepath)
+    return df
+
+
+def normalise_csv_with_report(
+    filepath: str | Path,
+) -> tuple[pd.DataFrame, NormaliseReport]:
+    """
+    Read a raw NHS A&E CSV file and return a clean, normalised DataFrame
+    together with a ``NormaliseReport`` describing what was observed.
+
     The function is era-agnostic: it handles all known NHS A&E CSV formats
     (pre-2018, 2018-19, and 2019+) by detecting which era's column names
     are present and converting "over 4hrs" figures to "within 4hrs" where
@@ -166,20 +232,31 @@ def normalise_csv(filepath: str | Path) -> pd.DataFrame:
 
     Returns
     -------
-    pandas.DataFrame with exactly the columns in OUTPUT_COLUMNS.
-    All values are stored as strings (matching the TEXT columns in the
+    (DataFrame, NormaliseReport).  The DataFrame has exactly the columns in
+    OUTPUT_COLUMNS, all values as strings (matching the TEXT columns in the
     raw.ae_attendances table).
 
     Raises
     ------
-    ValueError: If the file cannot be decoded.
-    KeyError:   If mandatory columns (org_code, period) are completely absent
-                after alias mapping — indicating an unrecognised file format.
+    ValueError:       If the file cannot be decoded.
+    SchemaDriftError: If any of REQUIRED_COLUMNS is absent after alias
+                      mapping — an unrecognised (new) file format.
     """
     filepath = Path(filepath)
     log.info("Normalising: %s", filepath.name)
 
     df = _try_read_csv(filepath)
+    raw_columns = [str(c).strip().lower() for c in df.columns]
+    report = NormaliseReport(
+        era=detect_era(raw_columns),
+        header_fingerprint=header_fingerprint(raw_columns),
+        unmapped_columns=[
+            c for c in raw_columns
+            if c not in COLUMN_ALIASES and c not in OUTPUT_COLUMNS
+        ],
+        rows_read=len(df),
+    )
+
     df = _normalise_column_names(df)
     df = _strip_values(df)
 
@@ -187,7 +264,18 @@ def normalise_csv(filepath: str | Path) -> pd.DataFrame:
     if any(c in df.columns for c in _OVER4_COLS):
         df = _convert_over4hr_to_within(df)
 
+    missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+    if missing:
+        raise SchemaDriftError(
+            f"{filepath.name}: unrecognised header layout (era={report.era}); "
+            f"missing required columns {missing}. Unmapped headers: "
+            f"{report.unmapped_columns}. Add aliases in config.ERA_ALIASES "
+            "(see docs/schema-evolution.md).",
+            report,
+        )
+
     df = _drop_non_data_rows(df)
+    report.rows_dropped = report.rows_read - len(df)
     df = _ensure_output_columns(df)
 
     # Normalise null markers in all columns to Python None
@@ -197,8 +285,9 @@ def normalise_csv(filepath: str | Path) -> pd.DataFrame:
     if "org_code" in df.columns:
         df["org_code"] = df["org_code"].str.upper()
 
-    log.info("  → %d rows after cleaning.", len(df))
-    return df.reset_index(drop=True)
+    report.rows_out = len(df)
+    log.info("  → %d rows after cleaning (%s).", len(df), report.era)
+    return df.reset_index(drop=True), report
 
 
 if __name__ == "__main__":

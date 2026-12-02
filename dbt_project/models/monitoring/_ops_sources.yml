@@ -1,0 +1,38 @@
+version: 2
+
+sources:
+  - name: ops
+    description: >
+      Append-only pipeline run metadata. Tables are defined in docker/init.sql;
+      pipeline_runs and file_loads are written by ingestion/load_raw.py,
+      dbt_results by the on-run-end hook (macros/log_dbt_results.sql).
+    schema: ops
+    tables:
+      - name: pipeline_runs
+        description: "One row per ingestion run."
+        loaded_at_field: started_at
+        freshness:
+          # The scheduled pipeline runs daily: a gap means the scheduler
+          # itself stopped (e.g. GitHub disabled the cron), not just NHS.
+          warn_after:  { count: 2, period: day }
+          error_after: { count: 7, period: day }
+        columns:
+          - name: run_id
+            tests: [unique, not_null]
+          - name: status
+            tests:
+              - accepted_values:
+                  arguments:
+                    values: [running, success, failed]
+
+      - name: file_loads
+        description: "One row per file processed per run (era, fingerprint, counts, errors)."
+        columns:
+          - name: status
+            tests:
+              - accepted_values:
+                  arguments:
+                    values: [loaded, already_loaded, empty, failed, download_failed]
+
+      - name: dbt_results
+        description: "One row per dbt node per invocation."

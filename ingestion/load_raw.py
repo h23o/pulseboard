@@ -13,11 +13,14 @@ Design principles
                so downstream models know the provenance of each record.
 * Fail loudly: the process exits non-zero if any file fails to download,
                normalise or load, so schedulers and CI mark the run red.
+* Observable:  every run and every file is recorded in ops.pipeline_runs /
+               ops.file_loads (see run_log.py), including crashes.
 
 Usage
 ─────
     python ingestion/load_raw.py                      # crawl NHS site → load
     python ingestion/load_raw.py --source-dir DIR     # load local CSVs only
+    python ingestion/load_raw.py --init-db            # create schemas/tables only
 """
 
 import argparse
@@ -27,6 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pandas as pd
 from sqlalchemy import create_engine, text
@@ -34,7 +38,8 @@ from sqlalchemy.engine import Engine
 
 from config import DB_URL
 from fetch_nhs import fetch_all_csvs
-from normalise import normalise_csv
+from normalise import SchemaDriftError, normalise_csv_with_report
+from run_log import FileLoad, RunLog, ensure_schema
 
 logging.basicConfig(
     level=logging.INFO,
@@ -147,6 +152,7 @@ def load_to_raw(
 class RunSummary:
     """Counts for one pipeline run, used for logs, exit code and CI summary."""
 
+    run_id: str = ""
     files_seen: int = 0
     files_loaded: int = 0
     files_skipped: int = 0
@@ -159,6 +165,7 @@ class RunSummary:
             "",
             "| Metric | Value |",
             "|---|---|",
+            f"| Run id (ops.pipeline_runs) | `{self.run_id}` |",
             f"| Files to process | {self.files_seen} |",
             f"| Files loaded | {self.files_loaded} |",
             f"| Files skipped (already loaded / empty) | {self.files_skipped} |",
@@ -179,6 +186,49 @@ def _write_ci_summary(summary: RunSummary) -> None:
             fh.write(summary.to_markdown())
 
 
+def _process_file(filepath: Path, engine, summary: RunSummary) -> FileLoad:
+    """Normalise and load one file, returning its ops.file_loads record."""
+    rec = FileLoad(source_file=filepath.name)
+    try:
+        df, report = normalise_csv_with_report(filepath)
+        rec.era = report.era
+        rec.header_fingerprint = report.header_fingerprint
+        rec.unmapped_columns = report.unmapped_columns
+        rec.rows_read = report.rows_read
+        rec.rows_dropped = report.rows_dropped
+
+        if df.empty:
+            log.warning("Empty DataFrame from %s – skipping.", filepath.name)
+            rec.status, rec.rows_loaded = "empty", 0
+            summary.files_skipped += 1
+            return rec
+
+        rec.profile(df)
+        inserted = load_to_raw(df, source_file=filepath.name, engine=engine)
+    except Exception as exc:
+        if isinstance(exc, SchemaDriftError):
+            log.error("Schema drift: %s", exc)
+            rec.era = exc.report.era
+            rec.header_fingerprint = exc.report.header_fingerprint
+            rec.unmapped_columns = exc.report.unmapped_columns
+            rec.rows_read = exc.report.rows_read
+        else:
+            log.error("Failed to process %s: %s", filepath.name, exc, exc_info=True)
+        rec.status, rec.error = "failed", f"{type(exc).__name__}: {exc}"
+        summary.failures.append(f"process: {filepath.name}")
+        return rec
+
+    rec.rows_loaded = inserted
+    if inserted:
+        rec.status = "loaded"
+        summary.files_loaded += 1
+        summary.rows_inserted += inserted
+    else:
+        rec.status = "already_loaded"
+        summary.files_skipped += 1
+    return rec
+
+
 def run(source_dir: Path | None = None) -> RunSummary:
     """
     End-to-end pipeline: fetch CSVs → normalise → load to raw.
@@ -188,41 +238,43 @@ def run(source_dir: Path | None = None) -> RunSummary:
        CI runner only downloads newly published files.
        With *source_dir*: loads every ``*.csv`` in that directory instead
        (used by CI with test fixtures, and for manual backfills).
-    2. For each file, calls ``normalise_csv`` to clean it.
+    2. For each file, calls ``normalise_csv_with_report`` to clean it.
     3. Calls ``load_to_raw`` to insert into raw.ae_attendances.
+
+    The run and each file are recorded in the ops schema.  If the run
+    crashes (e.g. the crawl finds no CSV links) the run row is still closed
+    with status 'failed' and the error, then the exception is re-raised.
     """
-    summary = RunSummary()
     engine = _get_engine()
+    ensure_schema(engine)
+    run_log = RunLog(engine, mode="local" if source_dir is not None else "crawl")
+    run_log.start()
+    summary = RunSummary(run_id=run_log.run_id)
 
-    if source_dir is not None:
-        local_files = sorted(source_dir.glob("*.csv"))
-        log.info("Loading %d local CSV file(s) from %s", len(local_files), source_dir)
-    else:
-        fetched = fetch_all_csvs(skip_filenames=loaded_source_files(engine))
-        local_files = fetched.paths
-        summary.failures += [f"download: {u}" for u in fetched.failed_urls]
-
-    summary.files_seen = len(local_files)
-
-    for filepath in local_files:
-        try:
-            df = normalise_csv(filepath)
-            if df.empty:
-                log.warning("Empty DataFrame from %s – skipping.", filepath.name)
-                summary.files_skipped += 1
-                continue
-            inserted = load_to_raw(df, source_file=filepath.name, engine=engine)
-        except Exception as exc:
-            log.error("Failed to process %s: %s", filepath.name, exc, exc_info=True)
-            summary.failures.append(f"process: {filepath.name}")
-            continue
-
-        if inserted:
-            summary.files_loaded += 1
-            summary.rows_inserted += inserted
+    try:
+        if source_dir is not None:
+            local_files = sorted(source_dir.glob("*.csv"))
+            log.info("Loading %d local CSV file(s) from %s", len(local_files), source_dir)
         else:
-            summary.files_skipped += 1
+            fetched = fetch_all_csvs(skip_filenames=loaded_source_files(engine))
+            local_files = fetched.paths
+            for url in fetched.failed_urls:
+                summary.failures.append(f"download: {url}")
+                run_log.record_file(FileLoad(
+                    source_file=Path(urlparse(url).path).name,
+                    status="download_failed",
+                    error=url,
+                ))
 
+        summary.files_seen = len(local_files)
+        for filepath in local_files:
+            run_log.record_file(_process_file(filepath, engine, summary))
+
+    except Exception as exc:
+        run_log.finish(summary, error=f"{type(exc).__name__}: {exc}")
+        raise
+
+    run_log.finish(summary)
     return summary
 
 
@@ -233,7 +285,17 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Load CSVs from this directory instead of crawling NHS England.",
     )
+    parser.add_argument(
+        "--init-db",
+        action="store_true",
+        help="Only create/upgrade the raw and ops schemas (docker/init.sql), then exit.",
+    )
     args = parser.parse_args(argv)
+
+    if args.init_db:
+        ensure_schema(_get_engine())
+        log.info("Database schemas are up to date.")
+        return 0
 
     log.info("═══ PulseBoard ingestion pipeline start ═══")
     summary = run(source_dir=args.source_dir)
