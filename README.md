@@ -1,15 +1,18 @@
 # PulseBoard
 
 [![CI](https://github.com/h23o/pulseboard/actions/workflows/ci.yml/badge.svg)](https://github.com/h23o/pulseboard/actions/workflows/ci.yml)
-[![Data pipeline](https://github.com/h23o/pulseboard/actions/workflows/pipeline.yml/badge.svg)](https://github.com/h23o/pulseboard/actions/workflows/pipeline.yml)
 
 An end-to-end data pipeline and dashboard for NHS England's A&E 4-hour
 performance statistics. It crawls every monthly CSV NHS England publishes
 (April 2018 to date), unifies files whose headers and meaning changed over time,
 models them with dbt in PostgreSQL, and serves a Next.js dashboard that queries
-the database directly. A scheduled workflow keeps the data current, and every run
-leaves an audit trail of what loaded, which header layout each file used, and how
-every data test did.
+the database directly. Every run leaves an audit trail of what loaded, which
+header layout each file used, and how every data test did.
+
+The project runs locally: Docker for PostgreSQL, one `make pipeline` to fetch
+new NHS releases, and the dashboard on `localhost`. A scheduled GitHub Actions
+workflow for running it unattended against a hosted database is included but
+switched off (see [below](#scheduled-refresh-pipelineyml)).
 
 **Highlights**
 
@@ -18,9 +21,9 @@ every data test did.
   Every layout maps to one canonical schema, a test proves that the same numbers
   in each format produce identical rows, and an unrecognised layout fails loudly
   instead of loading NULLs. See [docs/schema-evolution.md](docs/schema-evolution.md).
-- **Unattended and idempotent.** A daily GitHub Actions run downloads only new
-  files, loads each one in a single transaction, and is safe to re-run after any
-  failure.
+- **Idempotent and ready to schedule.** Each run downloads only new files, loads
+  each one in a single transaction, and is safe to re-run after any failure. The
+  same steps run locally with `make pipeline`, or daily in GitHub Actions.
 - **Observable over time.** Run metadata, per-file header fingerprints and every
   dbt test result are stored. dbt models track drift: missing trusts, sudden drops
   in attendances, outlier months. See [docs/data-quality.md](docs/data-quality.md).
@@ -177,14 +180,19 @@ raises `NoCsvLinksFound` and the run fails.
 ## Orchestration & CI/CD
 
 Both workflows call the same entry points you run locally, and `make pipeline`
-reproduces the scheduled run.
+reproduces the scheduled run. CI runs on every push; the scheduled refresh is
+currently **disabled**, because the project runs locally.
 
 ### Scheduled refresh: [`pipeline.yml`](.github/workflows/pipeline.yml)
 
-Runs daily at 10:17 UTC, or manually via "Run workflow" (optionally with
-`--full-refresh`). NHS England publishes on the second Thursday of each month at
-09:30 UK time, so a release is picked up the same day. On other days a run costs
-about ten page requests, because only files not yet loaded are downloaded.
+*Currently disabled. To turn it on, see
+[Running unattended against a hosted database](#running-unattended-against-a-hosted-database).*
+
+When enabled, it runs daily at 10:17 UTC, or manually via "Run workflow"
+(optionally with `--full-refresh`). NHS England publishes on the second Thursday
+of each month at 09:30 UK time, so a release is picked up the same day. On other
+days a run costs about ten page requests, because only files not yet loaded are
+downloaded.
 
 Steps: check secrets → `load_raw.py --init-db` → `load_raw.py` → `dbt build` →
 `dbt source freshness` → upload dbt artifacts. A shared `PIPELINE_RUN_ID` links
@@ -304,14 +312,26 @@ npm run dev                    # http://localhost:3000
 To load CSVs you already have instead of crawling:
 `.venv/bin/python ingestion/load_raw.py --source-dir path/to/csvs`.
 
-### Running the scheduled pipeline against a hosted database
+### Keeping it up to date
 
-Add repository secrets `DB_HOST`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`
-(optionally `DB_PORT`) for a hosted PostgreSQL such as Neon, Supabase or RDS.
-TLS defaults to `PGSSLMODE=require`; set a repository *variable* `PGSSLMODE` to
-change it. Until the secrets exist, scheduled runs skip with a warning. The first
-run creates the schemas and backfills the archive. Point the dashboard's
-`POSTGRES_URL` at the same database.
+NHS England publishes a new month on the second Thursday of each month. Start the
+database and run `make pipeline` afterwards; it fetches only the new files and
+rebuilds the models. The dashboard reads the database on every request, so a
+refresh shows the new month.
+
+### Running unattended against a hosted database
+
+Not set up at the moment. To run the daily refresh in GitHub Actions instead of
+locally:
+
+1. Create a hosted PostgreSQL (e.g. Neon, Supabase or RDS).
+2. Add repository secrets `DB_HOST`, `DB_NAME`, `DB_USER` and `DB_PASSWORD`
+   (optionally `DB_PORT`). TLS defaults to `PGSSLMODE=require`; set a repository
+   *variable* `PGSSLMODE` to change it.
+3. Re-enable the workflow and run it once: `gh workflow enable pipeline.yml`,
+   then `gh workflow run pipeline.yml`. The first run creates the schemas and
+   backfills the archive.
+4. Deploy the dashboard with `POSTGRES_URL` pointing at the same database.
 
 ---
 
@@ -321,7 +341,7 @@ run creates the schemas and backfills the archive. Point the dashboard's
 pulseboard/
 ├── .github/workflows/
 │   ├── ci.yml                    Unit tests, fixture load + dbt build, frontend build
-│   └── pipeline.yml              Daily ingest → dbt build → freshness
+│   └── pipeline.yml              Daily ingest → dbt build → freshness (disabled)
 ├── Makefile                      venv / test / pipeline / health …
 ├── docker-compose.yml            PostgreSQL 15
 ├── docker/init.sql               raw + ops schemas and tables (single source of DDL)
@@ -359,9 +379,9 @@ pulseboard/
 | Layer | Technology |
 |---|---|
 | Ingestion | Python 3.12+, requests, BeautifulSoup, pandas, SQLAlchemy |
-| Database | PostgreSQL 15 (Docker locally, any hosted Postgres in production) |
+| Database | PostgreSQL 15 (Docker locally; any hosted Postgres if deployed) |
 | Transformation | dbt-core (tested on 1.12), dbt-postgres, dbt-utils |
-| Orchestration / CI | GitHub Actions: daily cron + push/PR checks, Postgres service container |
+| Orchestration / CI | GitHub Actions: push/PR checks with a Postgres service container; daily cron workflow (disabled) |
 | Frontend | Next.js 14 (App Router, server components), TypeScript, Tailwind CSS, Recharts |
 | DB client | `postgres` npm package (tagged-template auto-parameterisation) |
 | Testing | pytest, pytest-mock, dbt data tests |
@@ -422,13 +442,14 @@ pipeline loaded last.
   a revision of a month already loaded would add a second copy. The
   `unique(month_date, org_code)` test would then fail the build. That is loud,
   but it needs a fix (keep the latest file per month in staging, or replace that
-  month's rows on load) before the scheduled pipeline meets its first revision.
+  month's rows on load) before the next revision of an already-loaded month is
+  published.
 - **Same headers, reversed meaning.** A format change that keeps the column names
   but flips their meaning can't be caught structurally. It would show up as
   4-hour swings across most trusts in `dq_trust_anomalies`.
 - **Per-file history starts at first load.** `ops.file_loads` covers files
   processed since run metadata was added. A fresh database has the full history.
 - **Unpinned dependencies.** `requirements.txt` sets minimum versions only, so a
-  scheduled run can pick up a new dbt release.
+  fresh `make venv` or CI run can pick up a new dbt release.
 - **Pipeline health isn't on the dashboard yet.** It's available through SQL and
   `make health`.

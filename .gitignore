@@ -38,6 +38,9 @@ frontend/*.tsbuildinfo
 frontend/.env.local
 frontend/.env.production
 
+# ── Cloudflare Wrangler local state ──────────────────────────────────────────
+.wrangler/
+
 # ── Docker ───────────────────────────────────────────────────────────────────
 # Volume data is managed by Docker, not tracked in git
 docker/postgres-data/
