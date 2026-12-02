@@ -56,9 +56,10 @@ RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
 # a file belongs to (stored in ops.file_loads) and tests can check each era
 # independently.  See docs/schema-evolution.md for the full story.
 #
-# Era 1  – pre-2018  (weekly XLS converted to monthly CSV, "within 4hr")
-# Era 2  – 2018-19   (first monthly CSV era, "Number of … over 4hrs")
-# Era 3  – 2019+     (current CSV format, "A&E attendances …", "over 4hrs")
+# Era 1  – pre-2018        (weekly XLS converted to monthly CSV, "within 4hr";
+#                            not linked from the current NHS pages)
+# Era 2  – Apr 2018–Mar 2020 ("Number of … over 4hrs")
+# Era 3  – Apr 2020–now      ("A&E attendances …", "Attendances over 4hrs")
 #
 # For eras 2 & 3 the 4-hour metric is "attendances OVER 4 hrs" (failures).
 # normalise.py detects this and converts:
@@ -141,7 +142,7 @@ ERA_ALIASES: dict[str, dict[str, str]] = {
     },
 
     # ────────────────────────────────────────────────────────────────────────
-    # ERA 2  (2018-19 monthly CSV: "Number of … over 4hrs")
+    # ERA 2  (Apr 2018 – Mar 2020 monthly CSV: "Number of … over 4hrs")
     # Maps to *_over4hr intermediate columns; normalise.py converts them.
     # ────────────────────────────────────────────────────────────────────────
     "era2": {
@@ -155,7 +156,7 @@ ERA_ALIASES: dict[str, dict[str, str]] = {
     },
 
     # ────────────────────────────────────────────────────────────────────────
-    # ERA 3  (2019+ monthly CSV: "A&E attendances …", "Attendances over 4hrs")
+    # ERA 3  (Apr 2020 – now: "A&E attendances …", "Attendances over 4hrs")
     # ────────────────────────────────────────────────────────────────────────
     "era3": {
         "a&e attendances type 1":                       "type1_att",

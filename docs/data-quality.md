@@ -182,6 +182,26 @@ order by processed_at desc;
 
 ---
 
+## What it found on the real archive
+
+First full load (October 2026 release: 103 files, 21,738 trust-months,
+283 trusts, April 2018 – October 2026). All 22 dbt tests passed, with no
+warnings, and every file loaded:
+
+| Finding | Where it shows | Interpretation |
+|---|---|---|
+| March and April 2020 attendances are outliers (z = −8.8 and −6.3; −22 % and −40 % MoM) | `dq_monthly_metrics.is_attendance_anomaly` | The COVID-19 lockdown, a real event |
+| 189 trusts with `attendance_drop` in April 2020, 55 in May, 23 in June | `dq_trust_anomalies` (the "many trusts in one month" query) | Same event. Many trusts moving together is the signature of a national cause, not a data fault |
+| March and May 2024 just above z = 3 | `dq_monthly_metrics` | Record attendance months; borderline, worth a look but expected |
+| Four header layouts, two of them semantic eras | `schema_versions` | See [schema-evolution.md](schema-evolution.md#what-the-current-archive-actually-contains) |
+| September 2024 file has stray `unnamed:` columns | `schema_versions.unmapped_columns` | A malformed NHS export; loaded correctly because the required columns were intact |
+| No trust-coverage drops or skipped months | `dq_monthly_metrics` | Publication has been complete since April 2018 |
+
+The latest-month tests only judge the newest month, so the 2020 outliers stay
+visible in the tables without warning on every run.
+
+---
+
 ## Backfilling history
 
 `ops.file_loads` and `schema_versions` cover files processed after this

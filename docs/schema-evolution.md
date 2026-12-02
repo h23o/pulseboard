@@ -1,7 +1,7 @@
 # Schema evolution: unifying three NHS CSV eras
 
-NHS England has published the monthly A&E files in three header layouts since
-2015, with no versioning. Between the first and second layouts, the 4-hour
+NHS England has published the monthly A&E files in three header layouts, with
+no versioning. Between the first and second layouts, the 4-hour
 measure also **reversed meaning**: it went from attendances *within* 4 hours
 (successes) to attendances *over* 4 hours (breaches). A naive loader either
 crashes on unknown headers or, worse, loads them as NULLs or with the 4-hour
@@ -17,7 +17,7 @@ when NHS England changes the format again.
 
 | | Era 1 | Era 2 | Era 3 |
 |---|---|---|---|
-| **Published** | 2015 – 2018 | 2018 – 2019 | 2019 – present |
+| **Months** | pre-2018 extracts (not linked from the current NHS pages) | Apr 2018 – Mar 2020 | Apr 2020 – present |
 | **Type 1 attendances header** | `Type 1 Departments - Major A&E - Total Attendances` | `Number of A&E attendances Type 1` | `A&E attendances Type 1` |
 | **Type 1 4-hour header** | `Type 1 Departments - Major A&E - Number of attendances within 4 hours` | `Number of attendances over 4hrs Type 1` | `Attendances over 4hrs Type 1` |
 | **4-hour measure means** | attendances **within** 4 h (successes) | attendances **over** 4 h (breaches) | attendances **over** 4 h (breaches) |
@@ -34,7 +34,26 @@ Attendances`). The full list lives in
 
 The `Period` value comes in two formats, `MSitAE-MARCH-2026` and `March 2019`.
 These vary independently of the header era, so they are handled separately
-(in dbt, below).
+(in dbt, below). Every file in the current archive uses the `MSitAE-` form.
+
+### What the current archive actually contains
+
+From `monitoring.schema_versions` after a full load of the October 2026
+release (103 files, April 2018 – October 2026):
+
+| Era | Header fingerprint | Months | Files | What differs |
+|---|---|---|---|---|
+| era2 | `82d26164a46b` | Apr 2018 – Mar 2020 | 24 | "Number of … over 4hrs" headers |
+| era3 | `c5182b8befae` | Apr 2020 – Jul 2020 | 4 | First Era 3 wording |
+| era3 | `c104524230b2` | Aug 2020 – present | 74 | Adds booked-appointment columns (ignored) |
+| era3 | `d578e735f91e` | Sep 2024 | 1 | Stray trailing columns (`unnamed: 22…26`, `a`) |
+
+So there are four physical layouts but only two semantic eras in the live
+archive. The fingerprint registry tells layouts apart even when alias mapping
+treats them the same, which is how the malformed September 2024 file was
+spotted. It loaded correctly because its required columns were intact. No
+Era 1 file is linked from the current NHS pages. Era 1 support is kept, and
+covered by a fixture, for older extracts loaded with `--source-dir`.
 
 ---
 
